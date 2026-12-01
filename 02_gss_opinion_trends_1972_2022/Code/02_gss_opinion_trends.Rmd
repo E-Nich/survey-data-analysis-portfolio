@@ -1,0 +1,322 @@
+---
+title: "Public Opinion Trends in the General Social Survey, 1972 to 2022"
+author: "Ethan Nichols"
+date: "Corrected version, November 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.8)
+```
+
+## Purpose
+
+This report tracks how Americans' views on government spending (military and health), confidence in institutions (the military and medicine), and political orientation have changed across 34 waves of the General Social Survey (GSS), 1972 to 2022. It then asks who holds those views, comparing men and women and generations.
+
+Every estimate is **survey weighted** and shown with a **95% confidence interval**, so the reader can tell a real change from sampling noise. This report replaces the original coursework versions (HW4 and HW5). The last section lists what was corrected.
+
+## Setup and data
+
+To run this report, install the packages once (`install.packages(c("dplyr", "tidyr", "ggplot2", "survey", "srvyr"))`) and place `GSS_all.csv` in the `Data/` folder next to `Code/`.
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(survey)
+library(srvyr)
+
+options(survey.lonely.psu = "adjust")
+```
+
+```{r data}
+gss <- read.csv("../Data/GSS_all.csv")
+```
+
+The file is a cumulative GSS extract with the survey design variables `newpsu` (primary sampling unit), `newstrat` (stratum), and `newweight` (sampling weight). All three are used below.
+
+```{r design}
+gss <- gss %>%
+  mutate(
+    generation = case_when(
+      cohort >= 1927 & cohort <= 1945 ~ "Silent",
+      cohort >= 1946 & cohort <= 1964 ~ "Baby Boom",
+      cohort >= 1965 & cohort <= 1980 ~ "Gen X",
+      cohort >= 1981 & cohort <= 1996 ~ "Millennial",
+      cohort >= 1997 & cohort <= 2012 ~ "Gen Z",
+      TRUE ~ NA_character_
+    ),
+    generation = factor(generation, levels = c("Silent", "Baby Boom", "Gen X", "Millennial", "Gen Z")),
+    sex_label = factor(sex, levels = c(1, 2), labels = c("Male", "Female"))
+  )
+
+des <- svydesign(ids = ~newpsu, strata = ~newstrat, weights = ~newweight,
+                 data = gss, nest = TRUE) %>%
+  as_survey()
+```
+
+### How the answers are coded
+
+This is where the original version went wrong, so the codes are listed explicitly. In the GSS, the spending questions are coded **1 = too little, 2 = about right, 3 = too much**. The confidence questions are coded **1 = a great deal, 2 = only some, 3 = hardly any**.
+
+```{r labels}
+spend_labels <- c("1" = "Too little", "2" = "About right", "3" = "Too much")
+conf_labels  <- c("1" = "A great deal", "2" = "Only some", "3" = "Hardly any")
+pol_labels   <- c("1" = "Extremely liberal", "2" = "Liberal", "3" = "Slightly liberal",
+                  "4" = "Moderate", "5" = "Slightly conservative", "6" = "Conservative",
+                  "7" = "Extremely conservative")
+
+data.frame(
+  Variable = c("natarms", "natheal", "conarmy", "conmedic"),
+  `Code 1` = c("Too little", "Too little", "A great deal", "A great deal"),
+  `Code 2` = c("About right", "About right", "Only some", "Only some"),
+  `Code 3` = c("Too much", "Too much", "Hardly any", "Hardly any"),
+  check.names = FALSE
+) %>% knitr::kable()
+```
+
+### Helper functions
+
+`share_by_year()` returns, for each year (and optional group), the weighted percentage giving each answer, with a 95% confidence interval and the unweighted number of respondents.
+
+```{r helpers}
+share_by_year <- function(design, var, labels, group = NULL, min_n = 0) {
+  grp <- c("year", group)
+  out <- lapply(as.integer(names(labels)), function(v) {
+    design %>%
+      filter(!is.na(.data[[var]])) %>%
+      { if (!is.null(group)) filter(., !is.na(.data[[group]])) else . } %>%
+      mutate(.ind = as.numeric(.data[[var]] == v)) %>%
+      group_by(across(all_of(grp))) %>%
+      summarise(pct = survey_mean(.ind, vartype = "ci") * 100,
+                n = unweighted(n()), .groups = "drop") %>%
+      mutate(answer = labels[[as.character(v)]])
+  })
+  bind_rows(out) %>%
+    mutate(across(c(pct, pct_low, pct_upp), ~ pmax(pmin(., 100), 0)),
+           answer = factor(answer, levels = unname(labels))) %>%
+    filter(n >= min_n)
+}
+
+plot_trend <- function(df, title, legend, group = "answer", colors = NULL) {
+  p <- ggplot(df, aes(x = year, y = pct, color = .data[[group]], fill = .data[[group]])) +
+    geom_ribbon(aes(ymin = pct_low, ymax = pct_upp), alpha = 0.15, color = NA) +
+    geom_line(linewidth = 0.9) +
+    geom_point(size = 1.2) +
+    scale_y_continuous(limits = c(0, 100), labels = function(x) paste0(x, "%")) +
+    labs(x = "Survey year", y = "Weighted percentage", color = legend, fill = legend,
+         title = title, caption = "Source: General Social Survey. Shaded bands are 95% confidence intervals.") +
+    theme_minimal() +
+    theme(legend.position = "bottom", plot.title = element_text(size = 14))
+  if (!is.null(colors)) p <- p + scale_color_manual(values = colors) + scale_fill_manual(values = colors)
+  p
+}
+
+spend_cols <- c("Too little" = "seagreen4", "About right" = "grey50", "Too much" = "royalblue3")
+conf_cols  <- c("A great deal" = "seagreen4", "Only some" = "grey50", "Hardly any" = "salmon3")
+```
+
+## 1. Views on government spending
+
+```{r spending-data}
+heal <- share_by_year(des, "natheal", spend_labels)
+arms <- share_by_year(des, "natarms", spend_labels)
+
+pick <- function(df, ans, yr) df %>% filter(answer == ans, year == yr)
+rng  <- function(df, ans) {
+  d <- df %>% filter(answer == ans)
+  list(lo = d[which.min(d$pct), ], hi = d[which.max(d$pct), ])
+}
+fmt <- function(x) sprintf("%.0f%%", x)
+```
+
+### Health spending
+
+```{r health-plot}
+plot_trend(heal, "Views on Spending for Health, 1973 to 2022", "We spend:", colors = spend_cols)
+```
+
+```{r health-numbers, include=FALSE}
+h_little <- rng(heal, "Too little")
+h_2022   <- pick(heal, "Too little", 2022)
+h_much_2022 <- pick(heal, "Too much", 2022)
+h_2010   <- pick(heal, "Too little", 2010)
+h_much_2010 <- pick(heal, "Too much", 2010)
+h_2004   <- pick(heal, "Too little", 2004)
+```
+
+In every wave, the largest group says the country spends **too little** on health. That share ranged from `r fmt(h_little$lo$pct)` (`r h_little$lo$year`) to `r fmt(h_little$hi$pct)` (`r h_little$hi$year`). It sat between about 57% and 60% from 1977 to 1986, climbed to `r fmt(h_2004$pct)` by 2004, and then fell sharply in 2010 to `r fmt(h_2010$pct)`, when "too much" rose to `r fmt(h_much_2010$pct)`. It has partly recovered since: in 2022, `r fmt(h_2022$pct)` said "too little" (95% CI `r fmt(h_2022$pct_low)` to `r fmt(h_2022$pct_upp)`) and `r fmt(h_much_2022$pct)` said "too much." The series is not a steady trend in either direction.
+
+### Military spending
+
+```{r arms-plot}
+plot_trend(arms, "Views on Spending for the Military, Armaments, and Defense, 1973 to 2022",
+           "We spend:", colors = spend_cols)
+```
+
+```{r arms-numbers, include=FALSE}
+a_little <- rng(arms, "Too little")
+a_much   <- rng(arms, "Too much")
+```
+
+Opinion on military spending moves much more than opinion on health. The share saying "too much" was highest in `r a_much$hi$year` (`r fmt(a_much$hi$pct)`) and lowest in `r a_much$lo$year` (`r fmt(a_much$lo$pct)`). The share saying "too little" peaked in `r a_little$hi$year` at `r fmt(a_little$hi$pct)`, and was lowest in `r a_little$lo$year` (`r fmt(a_little$lo$pct)`). These swings are far larger than the confidence intervals, so they reflect real changes in opinion rather than sampling noise.
+
+## 2. Confidence in institutions
+
+```{r confidence-data}
+army  <- share_by_year(des, "conarmy",  conf_labels)
+medic <- share_by_year(des, "conmedic", conf_labels)
+```
+
+```{r confidence-plots}
+plot_trend(army,  "Confidence in the Military, 1973 to 2022",   "Confidence:", colors = conf_cols)
+plot_trend(medic, "Confidence in Medicine, 1973 to 2022", "Confidence:", colors = conf_cols)
+```
+
+```{r confidence-numbers, include=FALSE}
+ar_gd <- rng(army, "A great deal"); ar_ha <- rng(army, "Hardly any")
+me_gd <- rng(medic, "A great deal")
+me_2022 <- pick(medic, "A great deal", 2022)
+```
+
+Few people have "hardly any" confidence in the military: that share never exceeded `r fmt(ar_ha$hi$pct)` (`r ar_ha$hi$year`). "A great deal" ranged from `r fmt(ar_gd$lo$pct)` (`r ar_gd$lo$year`) to `r fmt(ar_gd$hi$pct)` (`r ar_gd$hi$year`).
+
+For medicine, "a great deal" of confidence was highest in `r me_gd$hi$year` (`r fmt(me_gd$hi$pct)`) and lowest in `r me_gd$lo$year` (`r fmt(me_gd$lo$pct)`).
+
+## 3. Political orientation
+
+The seven categories are combined into three so that the lines are readable.
+
+```{r polviews}
+des_pol <- des %>%
+  mutate(pol3 = case_when(polviews %in% 1:3 ~ 1, polviews == 4 ~ 2, polviews %in% 5:7 ~ 3, TRUE ~ NA_real_))
+pol3_labels <- c("1" = "Liberal", "2" = "Moderate", "3" = "Conservative")
+pol <- share_by_year(des_pol, "pol3", pol3_labels)
+plot_trend(pol, "Political Orientation, 1974 to 2022", "Self-described:",
+           colors = c("Liberal" = "steelblue", "Moderate" = "grey50", "Conservative" = "firebrick"))
+```
+
+```{r pol-numbers, include=FALSE}
+pol_wide <- pol %>% select(year, answer, pct) %>% pivot_wider(names_from = answer, values_from = pct)
+n_waves <- nrow(pol_wide)
+n_mod_top <- sum(pol_wide$Moderate > pol_wide$Liberal & pol_wide$Moderate > pol_wide$Conservative)
+first <- pol_wide[1, ]; last <- pol_wide[n_waves, ]
+```
+
+Moderates are the largest group in `r n_mod_top` of `r n_waves` waves, but their share fell from `r fmt(first$Moderate)` in `r first$year` to `r fmt(last$Moderate)` in `r last$year`. Over the same period the conservative share rose from `r fmt(first$Conservative)` to `r fmt(last$Conservative)`, while the liberal share was roughly flat (`r fmt(first$Liberal)` to `r fmt(last$Liberal)`). By `r last$year`, moderates and conservatives are nearly the same size.
+
+## 4. Who holds these views? Men and women
+
+The first version of this section plotted the share of all people who gave a particular answer who were male or female. That shows who is *in* the answer group, not how likely each group is to give the answer, and because men and women are roughly equal in number it produced lines near 50% that said nothing about opinion. The charts below show, **within each group**, the share giving the answer.
+
+```{r sex-plots}
+heal_sex <- share_by_year(des, "natheal", c("1" = "Too little"), group = "sex_label") %>%
+  rename(group = sex_label)
+medic_sex <- share_by_year(des, "conmedic", c("1" = "A great deal"), group = "sex_label") %>%
+  rename(group = sex_label)
+
+sex_cols <- c("Male" = "steelblue", "Female" = "firebrick")
+plot_trend(heal_sex, "Share Saying We Spend Too Little on Health, by Sex", "Sex", group = "group", colors = sex_cols)
+plot_trend(medic_sex, "Share With a Great Deal of Confidence in Medicine, by Sex", "Sex", group = "group", colors = sex_cols)
+```
+
+Is the difference between men and women real? A design-based test of the gap in each recent year the question was asked:
+
+```{r sex-test}
+sex_gap_num <- bind_rows(lapply(c(2010, 2016, 2018, 2021, 2022), function(yr) {
+  d <- des %>% filter(year == yr, !is.na(natheal), !is.na(sex_label)) %>%
+    mutate(ind = as.numeric(natheal == 1))
+  t <- svyttest(ind ~ sex_label, design = d)
+  data.frame(Year = yr, est = 100 * unname(t$estimate),
+             lo = 100 * t$conf.int[1], hi = 100 * t$conf.int[2], p = t$p.value)
+}))
+
+sex_gap_num %>%
+  transmute(Year,
+            `Female minus male (points)` = sprintf("%.1f", est),
+            `95% CI` = sprintf("%.1f to %.1f", lo, hi),
+            `p-value` = format.pval(p, digits = 2, eps = 0.001)) %>%
+  knitr::kable()
+```
+
+```{r sex-numbers, include=FALSE}
+s22 <- heal_sex %>% filter(year == 2022)
+m <- s22 %>% filter(group == "Male"); f <- s22 %>% filter(group == "Female")
+sx22 <- sex_gap_num %>% filter(Year == 2022)
+stopifnot(all(sex_gap_num$lo > 0))  # the text below says every interval excludes zero
+```
+
+Women were more likely than men to say we spend too little on health in every one of these years. The gap ranged from `r sprintf("%.1f", min(sex_gap_num$est))` to `r sprintf("%.1f", max(sex_gap_num$est))` percentage points, and the 95% confidence interval excluded zero each time. In 2022, `r fmt(m$pct)` of men and `r fmt(f$pct)` of women said "too little," a gap of `r sprintf("%.1f", sx22$est)` points (95% CI `r sprintf("%.1f", sx22$lo)` to `r sprintf("%.1f", sx22$hi)`). Because the gap shows up repeatedly rather than in one year, it is more convincing than any single test.
+
+## 5. Who holds these views? Generations
+
+Generation is calculated from birth year. Years with fewer than 50 respondents in a generation are dropped, because their estimates are too noisy to read. Gen Z appears only in the most recent waves.
+
+```{r generation-plots}
+heal_gen <- share_by_year(des, "natheal", c("1" = "Too little"), group = "generation", min_n = 50) %>%
+  rename(group = generation)
+medic_gen <- share_by_year(des, "conmedic", c("1" = "A great deal"), group = "generation", min_n = 50) %>%
+  rename(group = generation)
+
+gen_cols <- c("Silent" = "grey40", "Baby Boom" = "darkorange2", "Gen X" = "seagreen4",
+              "Millennial" = "royalblue3", "Gen Z" = "orchid4")
+plot_trend(heal_gen, "Share Saying We Spend Too Little on Health, by Generation", "Generation", group = "group", colors = gen_cols)
+plot_trend(medic_gen, "Share With a Great Deal of Confidence in Medicine, by Generation", "Generation", group = "group", colors = gen_cols)
+```
+
+```{r generation-numbers, include=FALSE}
+g22 <- heal_gen %>% filter(year == 2022)
+gz <- g22 %>% filter(group == "Gen Z"); bb <- g22 %>% filter(group == "Baby Boom")
+```
+
+In 2022, `r fmt(bb$pct)` of Baby Boomers (95% CI `r fmt(bb$pct_low)` to `r fmt(bb$pct_upp)`) and `r fmt(gz$pct)` of Gen Z (95% CI `r fmt(gz$pct_low)` to `r fmt(gz$pct_upp)`) said we spend too little on health. The generation lines mostly move together from year to year and their confidence bands overlap heavily, so the survey year matters more than generation in this series. The original version claimed that one generation "shot up" and held first place; the weighted estimates with confidence intervals do not support that. Generation and age are tangled together in a single survey year: older people differ from younger people because of when they were born *and* because of where they are in life. These charts cannot separate the two.
+
+## 6. Has opinion really changed over time?
+
+Comparing the first and last waves, with a design-based test of the difference:
+
+```{r change-test}
+change_test <- function(var, value, label) {
+  d <- des %>% filter(year %in% c(1973, 2022), !is.na(.data[[var]])) %>%
+    mutate(ind = as.numeric(.data[[var]] == value), wave = factor(year))
+  t <- svyttest(ind ~ wave, design = d)
+  means <- d %>% group_by(year) %>% summarise(m = survey_mean(ind), .groups = "drop")
+  data.frame(
+    Measure = label,
+    `1973` = sprintf("%.1f%%", 100 * means$m[means$year == 1973]),
+    `2022` = sprintf("%.1f%%", 100 * means$m[means$year == 2022]),
+    `Change (pts)` = sprintf("%+.1f", 100 * unname(t$estimate)),
+    `95% CI` = sprintf("%.1f to %.1f", 100 * t$conf.int[1], 100 * t$conf.int[2]),
+    `p-value` = format.pval(t$p.value, digits = 2, eps = 0.001),
+    check.names = FALSE
+  )
+}
+bind_rows(
+  change_test("natheal", 1, "Health spending: too little"),
+  change_test("natarms", 3, "Military spending: too much"),
+  change_test("conmedic", 1, "Confidence in medicine: a great deal"),
+  change_test("conarmy", 1, "Confidence in the military: a great deal")
+) %>% knitr::kable()
+```
+
+A change is only worth reporting if its confidence interval excludes zero. A caution applies to long trends: GSS sampling and weighting methods were revised over the decades, so part of a very long-run difference can reflect how the survey was designed rather than a change in opinion. Short intervals and the pattern across many waves are more reliable than a comparison of two end points.
+
+## Limitations
+
+- The estimates use the weights and design variables in the course file. They have not been checked against NORC's documentation for each wave.
+- Some questions were asked of only a portion of respondents in some waves, so sample sizes vary by year. The unweighted counts are in the underlying tables.
+- These are descriptive results. They do not explain *why* opinion changed.
+
+## Corrections to the original coursework version (HW4 and HW5)
+
+1. **Reversed answer labels.** The original plots labeled code 1 as "too much" and code 3 as "too little," so the written conclusions about health and military spending were backwards. For example, the original said about 65% of Americans think we spend too much on health. The data show that about two thirds say **too little**.
+2. **Wrong denominator in the group comparisons.** The original showed what share of an answer group was male or female, rather than the share of each group giving the answer.
+3. **No uncertainty.** The original showed no confidence intervals or tests.
+4. **Reproducibility.** File paths pointed to one computer and a package installation ran inside the report.
+
+```{r session}
+sessionInfo()
+```

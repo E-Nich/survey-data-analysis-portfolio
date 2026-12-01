@@ -1,0 +1,440 @@
+---
+title: "Who Wants More Government Spending? Modeling and Segmenting Public Opinion in the GSS, 2018 to 2022"
+author: "Ethan Nichols"
+date: "November 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+```
+
+## 1. Question, data, and design
+
+**Question.** Which problems do Americans think the government should spend more or less on, which groups want more health spending, and do respondents fall into distinct "spending segments"?
+
+**Data.** The General Social Survey (GSS) waves of 2018, 2021, and 2022 (9,924 respondents). The GSS asks whether the country is spending *too little*, *about the right amount*, or *too much* on each of 15 problems.
+
+**Method.** Every estimate uses the GSS complex survey design (strata, primary sampling units, and sampling weights) and is reported with a 95% confidence interval or a design-based test. The analysis has four parts: descriptive estimates, subgroup tests, a weighted logistic regression, and a latent class segmentation.
+
+To run this report, install the packages once (`install.packages(c("dplyr", "tidyr", "ggplot2", "survey", "srvyr", "poLCA"))`) and place `GSS_all.csv` in the `Data/` folder next to `Code/`.
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(survey)
+library(srvyr)
+library(poLCA)
+
+options(survey.lonely.psu = "adjust")
+set.seed(2026)
+fmt <- function(x, d = 0) sprintf(paste0("%.", d, "f%%"), x)
+```
+
+```{r data}
+gss <- read.csv("../Data/GSS_all.csv")
+
+items <- c("natspac", "natenvir", "natheal", "natcity", "natcrime", "natdrug", "nateduc",
+           "natrace", "natarms", "nataid", "natfare", "natroad", "natsoc", "natmass", "natpark")
+item_labels <- c(natspac = "Space exploration", natenvir = "The environment", natheal = "Health",
+                 natcity = "Big-city problems", natcrime = "Crime", natdrug = "Drug addiction",
+                 nateduc = "Education", natrace = "Conditions of Black Americans",
+                 natarms = "Military and defense", nataid = "Foreign aid", natfare = "Welfare",
+                 natroad = "Highways and bridges", natsoc = "Social Security",
+                 natmass = "Mass transportation", natpark = "Parks and recreation")
+
+# GSS coding for these questions: 1 = too little, 2 = about right, 3 = too much
+d <- gss %>%
+  filter(year %in% c(2018, 2021, 2022)) %>%
+  mutate(
+    party3 = factor(case_when(partyid %in% 0:2 ~ "Democrat", partyid == 3 ~ "Independent",
+                              partyid %in% 4:6 ~ "Republican"),
+                    levels = c("Democrat", "Independent", "Republican")),
+    degree_f = factor(degree, 0:4, c("Less than high school", "High school", "Junior college",
+                                     "Bachelor's", "Graduate")),
+    sex_f  = factor(sex, 1:2, c("Male", "Female")),
+    race_f = factor(race, 1:3, c("White", "Black", "Other")),
+    age10  = age / 10,
+    year_f = factor(year),
+    health_more = as.numeric(natheal == 1)
+  )
+
+des <- svydesign(ids = ~newpsu, strata = ~newstrat, weights = ~newweight, data = d, nest = TRUE) %>%
+  as_survey()
+```
+
+**Mode caution.** The GSS changed how it collects data around 2021, so differences between 2021, 2022, and 2018 can reflect survey mode as well as opinion. Year is included as a control in the model and the wave comparison is reported separately in Section 6.
+
+## 2. What does the public want to spend more or less on?
+
+```{r toplines}
+topline <- bind_rows(lapply(items, function(v) {
+  des %>%
+    filter(!is.na(.data[[v]])) %>%
+    mutate(little = as.numeric(.data[[v]] == 1), much = as.numeric(.data[[v]] == 3)) %>%
+    summarise(little = survey_mean(little, vartype = "ci"),
+              much   = survey_mean(much,   vartype = "ci"),
+              n      = unweighted(n())) %>%
+    mutate(item = v)
+})) %>%
+  mutate(label = item_labels[item],
+         across(c(little, little_low, little_upp, much, much_low, much_upp), ~ 100 * .)) %>%
+  arrange(desc(little))
+
+ggplot(topline, aes(x = reorder(label, little), y = little)) +
+  geom_col(fill = "seagreen4", width = 0.7) +
+  geom_errorbar(aes(ymin = little_low, ymax = little_upp), width = 0.25) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 100), labels = function(x) paste0(x, "%")) +
+  labs(x = NULL, y = "Weighted percentage saying we spend 'too little'",
+       title = "Where Americans Want More Spending, 2018 to 2022",
+       caption = "Source: General Social Survey. Bars show 95% confidence intervals.") +
+  theme_minimal()
+
+topline %>%
+  transmute(Problem = label,
+            `Too little` = fmt(little), `95% CI (too little)` = sprintf("%.0f to %.0f", little_low, little_upp),
+            `Too much` = fmt(much), `95% CI (too much)` = sprintf("%.0f to %.0f", much_low, much_upp)) %>%
+  knitr::kable()
+
+tl <- function(lab, col) topline[[col]][topline$label == lab]
+stopifnot(abs(tl("Military and defense", "little") - tl("Military and defense", "much")) < 5,
+          abs(tl("Space exploration", "little") - tl("Space exploration", "much")) < 5)
+```
+
+Education is the top priority: `r fmt(tl("Education", "little"))` say we spend too little (95% CI `r sprintf("%.0f", tl("Education", "little_low"))` to `r sprintf("%.0f", tl("Education", "little_upp"))`), followed by health (`r fmt(tl("Health", "little"))`) and the environment (`r fmt(tl("The environment", "little"))`). Foreign aid is the clear outlier in the other direction: only `r fmt(tl("Foreign aid", "little"))` want more and `r fmt(tl("Foreign aid", "much"))` want less. Opinion on military spending and space exploration is split, with about as many saying "too much" as "too little" (military: `r fmt(tl("Military and defense", "little"))` versus `r fmt(tl("Military and defense", "much"))`).
+
+## 3. Do groups differ on health spending?
+
+```{r subgroups}
+des_h <- des %>% filter(!is.na(health_more), !is.na(party3), !is.na(degree_f))
+
+by_party <- des_h %>% group_by(party3) %>%
+  summarise(p = survey_mean(health_more, vartype = "ci") * 100, n = unweighted(n()))
+by_party %>%
+  transmute(Party = party3, `Say 'too little' on health` = fmt(p),
+            `95% CI` = sprintf("%.0f to %.0f", p_low, p_upp), n) %>%
+  knitr::kable()
+
+chi_party <- svychisq(~ health_more + party3, design = des_h)   # Rao-Scott design-based test
+chi_party
+```
+
+Pairwise differences in party, with a Bonferroni adjustment for three comparisons:
+
+```{r pairwise}
+pair <- function(a, b) {
+  dd <- des_h %>% filter(party3 %in% c(a, b)) %>% mutate(g = as.numeric(party3 == a))
+  t <- svyttest(health_more ~ g, design = dd)
+  data.frame(Comparison = paste(a, "minus", b), est = 100 * unname(t$estimate),
+             lo = 100 * t$conf.int[1], hi = 100 * t$conf.int[2], p_raw = t$p.value, row.names = NULL)
+}
+pairs_num <- bind_rows(pair("Democrat", "Independent"), pair("Democrat", "Republican"),
+                       pair("Independent", "Republican")) %>%
+  mutate(p_adj = pmin(p_raw * 3, 1))
+pairs_num %>%
+  transmute(Comparison, `Difference (points)` = sprintf("%+.1f", est),
+            `95% CI` = sprintf("%.1f to %.1f", lo, hi),
+            `Adjusted p` = format.pval(p_adj, digits = 2, eps = 0.001)) %>%
+  knitr::kable()
+```
+
+```{r by-degree}
+by_degree <- des_h %>% group_by(degree_f) %>%
+  summarise(p = survey_mean(health_more, vartype = "ci") * 100, n = unweighted(n()))
+by_degree %>%
+  transmute(Education = degree_f, `Say 'too little' on health` = fmt(p),
+            `95% CI` = sprintf("%.0f to %.0f", p_low, p_upp), n) %>%
+  knitr::kable()
+```
+
+```{r subgroup-check, include=FALSE}
+stopifnot(chi_party$p.value < 0.001, all(pairs_num$p_adj < 0.05))
+dr <- pairs_num[pairs_num$Comparison == "Democrat minus Republican", ]
+```
+
+Party is the dividing line: `r fmt(by_party$p[1])` of Democrats, `r fmt(by_party$p[2])` of Independents, and `r fmt(by_party$p[3])` of Republicans say we spend too little on health. The overall test is significant (Rao-Scott p < 0.001), and each of the three pairwise gaps is significant after the Bonferroni adjustment. The Democrat-Republican gap is `r sprintf("%.0f", dr$est)` points (95% CI `r sprintf("%.0f", dr$lo)` to `r sprintf("%.0f", dr$hi)`). Education matters less and not in a straight line: adults without a high school diploma are the least likely to want more health spending (`r fmt(by_degree$p[1])`), and the other four groups fall within a narrow band of `r sprintf("%.0f", min(by_degree$p[-1]))` to `r sprintf("%.0f", max(by_degree$p[-1]))` percent.
+
+## 4. Modeling support for more health spending
+
+A survey-weighted logistic regression of whether the respondent says we spend *too little* on health, on age, sex, race, education, party identification, and survey year.
+
+```{r model}
+mod_df <- d %>% filter(!is.na(natheal), !is.na(party3), !is.na(degree_f), !is.na(race_f),
+                       !is.na(age), !is.na(sex_f))
+des_mod <- svydesign(ids = ~newpsu, strata = ~newstrat, weights = ~newweight, data = mod_df, nest = TRUE)
+
+fml <- health_more ~ age10 + sex_f + race_f + degree_f + party3 + year_f
+m1 <- svyglm(fml, design = des_mod, family = quasibinomial())
+
+coef_tab <- cbind(OR = exp(coef(m1)), exp(confint(m1)), p = summary(m1)$coefficients[, 4])
+nice <- c("(Intercept)" = "Intercept", age10 = "Age (per 10 years)", sex_fFemale = "Female (vs. male)",
+          race_fBlack = "Black (vs. white)", race_fOther = "Other race (vs. white)",
+          `degree_fHigh school` = "High school (vs. less than high school)",
+          `degree_fJunior college` = "Junior college (vs. less than high school)",
+          `degree_fBachelor's` = "Bachelor's (vs. less than high school)",
+          degree_fGraduate = "Graduate (vs. less than high school)",
+          party3Independent = "Independent (vs. Democrat)", party3Republican = "Republican (vs. Democrat)",
+          year_f2021 = "2021 (vs. 2018)", year_f2022 = "2022 (vs. 2018)")
+data.frame(Predictor = nice[rownames(coef_tab)],
+           `Odds ratio` = sprintf("%.2f", coef_tab[, "OR"]),
+           `95% CI` = sprintf("%.2f to %.2f", coef_tab[, 2], coef_tab[, 3]),
+           `p-value` = format.pval(coef_tab[, "p"], digits = 2, eps = 0.001),
+           check.names = FALSE, row.names = NULL) %>%
+  filter(Predictor != "Intercept") %>%
+  knitr::kable()
+
+orr  <- function(nm) sprintf("%.2f", coef_tab[nm, "OR"])
+orci <- function(nm) sprintf("%.2f to %.2f", coef_tab[nm, 2], coef_tab[nm, 3])
+stopifnot(coef_tab["party3Republican", "OR"] < coef_tab["party3Independent", "OR"],
+          coef_tab["party3Independent", "OR"] < 1, coef_tab["sex_fFemale", "p"] < 0.001,
+          coef_tab["race_fBlack", "p"] > 0.05, coef_tab["degree_fGraduate", "p"] > 0.05,
+          coef_tab["age10", "OR"] < 1)
+```
+
+Holding the other variables constant, party identification is by far the strongest predictor. The odds that a Republican says "too little" are `r orr("party3Republican")` times those of an otherwise similar Democrat (95% CI `r orci("party3Republican")`), and the odds for an Independent are `r orr("party3Independent")` times. Women have higher odds than men (OR `r orr("sex_fFemale")`), and each additional ten years of age lowers the odds slightly (OR `r orr("age10")`). Black and white respondents do not differ once the other variables are held constant (OR `r orr("race_fBlack")`, 95% CI `r orci("race_fBlack")`), while respondents of other races are less likely to say "too little" (OR `r orr("race_fOther")`). Education is not a straight line: high school, junior college, and bachelor's respondents all have higher odds than those without a high school diploma, but graduate-degree holders do not differ significantly from them (OR `r orr("degree_fGraduate")`, 95% CI `r orci("degree_fGraduate")`).
+
+Odds ratios are hard to read, so here are **predicted probabilities** for each party and education level, averaging over everyone else in the sample (a "standardized" prediction). The confidence intervals come from 100 bootstrap replicate weights, which respect the survey design.
+
+```{r std-pred}
+rep_des <- as.svrepdesign(des_mod, type = "bootstrap", replicates = 100)
+
+std_pred <- function(var) {
+  lv <- levels(mod_df[[var]])
+  res <- withReplicates(rep_des, function(w, data) {
+    data$.w <- w
+    mod <- glm(fml, data = data, weights = .w, family = quasibinomial())
+    sapply(lv, function(l) {
+      nd <- data
+      nd[[var]] <- factor(l, levels = lv)
+      weighted.mean(predict(mod, nd, type = "response"), w)
+    })
+  })
+  data.frame(level = lv, est = 100 * coef(res), se = 100 * SE(res)) %>%
+    mutate(low = est - 1.96 * se, upp = est + 1.96 * se, var = var)
+}
+
+pp_party  <- std_pred("party3")
+pp_degree <- std_pred("degree_f")
+
+bind_rows(pp_party, pp_degree) %>%
+  mutate(level = factor(level, levels = unique(level)),
+         group = ifelse(var == "party3", "Party identification", "Education")) %>%
+  ggplot(aes(x = level, y = est)) +
+  geom_point(size = 2.5, color = "seagreen4") +
+  geom_errorbar(aes(ymin = low, ymax = upp), width = 0.2, color = "seagreen4") +
+  facet_wrap(~ group, scales = "free_x") +
+  scale_y_continuous(limits = c(0, 100), labels = function(x) paste0(x, "%")) +
+  labs(x = NULL, y = "Predicted share saying 'too little' on health",
+       title = "Predicted Support for More Health Spending",
+       caption = "Standardized predictions from the weighted logistic model, with 95% confidence intervals.") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+```
+
+```{r pp-text, include=FALSE}
+stopifnot(pp_party$est[1] > pp_party$est[2], pp_party$est[2] > pp_party$est[3])
+```
+
+After adjusting for everything else in the model, the predicted share saying "too little" is `r fmt(pp_party$est[1])` for Democrats, `r fmt(pp_party$est[2])` for Independents, and `r fmt(pp_party$est[3])` for Republicans. These match the raw shares in Section 3 closely, so the party gap is not an artifact of differences in age, sex, race, or education.
+
+**How well does the model fit?** Respondents are grouped into ten bins by predicted probability, and the weighted share who actually said "too little" is compared with the average prediction in each bin.
+
+```{r calibration}
+mod_df$pred <- predict(m1, newdata = mod_df, type = "response")
+mod_df$bin  <- ntile(mod_df$pred, 10)
+calib <- mod_df %>% group_by(bin) %>%
+  summarise(Predicted = 100 * weighted.mean(pred, newweight),
+            Observed  = 100 * weighted.mean(health_more, newweight), n = n())
+calib %>% mutate(across(c(Predicted, Observed), ~ sprintf("%.1f%%", .))) %>%
+  rename(`Decile of predicted probability` = bin) %>% knitr::kable()
+```
+
+```{r calib-text, include=FALSE}
+max_gap <- max(abs(calib$Predicted - calib$Observed))
+```
+
+The model is well calibrated: in every decile the average prediction is within `r sprintf("%.1f", max_gap)` percentage points of the observed share.
+
+**Does weighting matter?** Odds ratios from an unweighted model, for comparison:
+
+```{r unweighted}
+m_unw <- glm(fml, data = mod_df, family = binomial())
+unw <- exp(coef(m_unw))
+cmp <- data.frame(Predictor = nice[names(unw)], Weighted = round(coef_tab[names(unw), "OR"], 2),
+                  Unweighted = round(unw, 2), row.names = NULL) %>% filter(Predictor != "Intercept")
+knitr::kable(cmp)
+```
+
+For party and age, the weighted and unweighted results are nearly identical. For education and for "other race," they differ noticeably (for example, the odds ratio for a high school diploma is `r orr("degree_fHigh school")` weighted but `r sprintf("%.2f", unw["degree_fHigh school"])` unweighted), which is why the weights matter when estimates are meant to describe the whole population.
+
+## 5. Segmenting respondents with latent class analysis
+
+Latent class analysis (LCA) looks for hidden groups of respondents whose answers follow similar patterns across all 15 spending questions. Respondents missing any of the 15 answers are dropped (listwise), and the model is fit on the remaining cases.
+
+```{r lca-prep}
+lca_df <- d %>% filter(complete.cases(across(all_of(items))))
+cat("Respondents used for segmentation:", nrow(lca_df), "of", nrow(d), "\n")
+
+f_lca <- as.formula(paste0("cbind(", paste(items, collapse = ","), ") ~ 1"))
+```
+
+**How many segments?** Models with two to six classes were compared. The BIC keeps falling as classes are added, which is typical with thousands of respondents, so the choice also rests on whether the classes are distinct and large enough to matter.
+
+```{r lca-fit, results="hide"}
+fits <- lapply(2:6, function(k) poLCA(f_lca, lca_df[, items], nclass = k, nrep = 10, maxiter = 3000, verbose = FALSE))
+```
+
+```{r lca-compare}
+data.frame(Classes = 2:6, BIC = sapply(fits, function(m) round(m$bic)),
+           `Smallest class` = sapply(fits, function(m) fmt(100 * min(m$P))),
+           check.names = FALSE) %>%
+  knitr::kable()
+```
+
+```{r lca-choose}
+K <- 4
+m_lca <- fits[[K - 1]]
+
+# check stability: refit from different random starts
+llik <- sapply(1:3, function(s) { set.seed(s); poLCA(f_lca, lca_df[, items], nclass = K, nrep = 5, maxiter = 3000, verbose = FALSE)$llik })
+stopifnot(diff(range(llik)) < 1)
+```
+
+The four-class solution reached the same best log-likelihood from every random start (stability check passed), its smallest class is `r fmt(100 * min(m_lca$P))` of respondents, and the classes are clearly different. The classes come out of the model unlabeled, so they are named below from their answer patterns.
+
+```{r lca-names}
+p_little <- sapply(items, function(it) m_lca$probs[[it]][, 1])   # rows = classes
+p_much   <- sapply(items, function(it) m_lca$probs[[it]][, 3])
+
+cls_prog   <- which.max(p_little[, "natenvir"])
+cls_restr  <- which.max(p_much[, "nataid"])
+rest       <- setdiff(1:K, c(cls_prog, cls_restr))
+cls_needs  <- rest[which.max(p_little[rest, "natheal"])]
+cls_status <- setdiff(rest, cls_needs)
+stopifnot(length(unique(c(cls_prog, cls_restr, cls_needs, cls_status))) == K)
+
+class_names <- character(K)
+class_names[cls_prog]   <- "Expand social programs"
+class_names[cls_restr]  <- "Restrain social spending"
+class_names[cls_needs]  <- "Fund domestic needs"
+class_names[cls_status] <- "Moderate demands"
+
+lca_df$segment <- factor(class_names[m_lca$predclass], levels = c("Expand social programs", "Fund domestic needs",
+                                                                  "Moderate demands", "Restrain social spending"))
+```
+
+```{r lca-heatmap, fig.height = 6.5}
+prof <- bind_rows(
+  as.data.frame(p_little) %>% mutate(segment = class_names, answer = "Too little"),
+  as.data.frame(p_much)   %>% mutate(segment = class_names, answer = "Too much")
+) %>%
+  pivot_longer(all_of(items), names_to = "item", values_to = "prob") %>%
+  mutate(item = factor(item_labels[item], levels = rev(unname(item_labels))),
+         segment = factor(segment, levels = levels(lca_df$segment)))
+
+ggplot(prof, aes(x = segment, y = item, fill = prob)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.0f", 100 * prob)), size = 3) +
+  facet_wrap(~ answer) +
+  scale_fill_gradient(low = "white", high = "seagreen4", limits = c(0, 1), name = "Probability") +
+  labs(x = NULL, y = NULL, title = "How Each Segment Answers (percent giving each answer)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+Segment sizes and profiles, weighted to the population:
+
+```{r segment-profile}
+des_lca <- svydesign(ids = ~newpsu, strata = ~newstrat, weights = ~newweight, data = lca_df, nest = TRUE)
+
+size <- svymean(~segment, des_lca)
+ci <- confint(size)
+size_tab <- data.frame(Segment = levels(lca_df$segment),
+                       `Share of adults` = fmt(100 * coef(size)),
+                       `95% CI` = sprintf("%.0f to %.0f", 100 * ci[, 1], 100 * ci[, 2]), check.names = FALSE)
+knitr::kable(size_tab)
+
+party_by_seg <- svytable(~ segment + party3, des_lca)
+round(100 * prop.table(party_by_seg, 1), 0)
+svychisq(~ segment + party3, des_lca)
+
+deg_by_seg <- svytable(~ segment + degree_f, des_lca)
+round(100 * prop.table(deg_by_seg, 1), 0)
+
+age_seg <- svyby(~ age, ~ segment, des_lca, svymean, na.rm = TRUE)
+age_seg
+
+pl <- function(cls, it) fmt(100 * p_little[cls, it])
+pm <- function(cls, it) fmt(100 * p_much[cls, it])
+pty <- 100 * prop.table(party_by_seg, 1)
+bach <- 100 * rowSums(prop.table(deg_by_seg, 1)[, c("Bachelor's", "Graduate")])
+stopifnot(pty["Expand social programs", "Democrat"] > 70, pty["Restrain social spending", "Republican"] > 70,
+          all(abs(pty[c("Fund domestic needs", "Moderate demands"), "Democrat"] -
+                  pty[c("Fund domestic needs", "Moderate demands"), "Republican"]) < 5),
+          names(which.max(bach)) == "Expand social programs",
+          p_little[cls_status, "natheal"] < p_little[cls_needs, "natheal"],
+          p_little[cls_status, "natheal"] > p_little[cls_restr, "natheal"],
+          p_little[cls_status, "natenvir"] > p_little[cls_restr, "natenvir"],
+          age_seg$age[age_seg$segment == "Restrain social spending"] == max(age_seg$age),
+          age_seg$age[age_seg$segment == "Expand social programs"] == min(age_seg$age))
+```
+
+**What the four segments look like:**
+
+- **Expand social programs** (`r fmt(100 * coef(size)[1])` of adults). This group wants more spending on the environment (`r pl(cls_prog, "natenvir")` say "too little"), education (`r pl(cls_prog, "nateduc")`), health (`r pl(cls_prog, "natheal")`), drug addiction, welfare, and conditions of Black Americans, and `r pm(cls_prog, "natarms")` think the military gets too much. It is `r sprintf("%.0f", pty["Expand social programs", "Democrat"])`% Democratic, the youngest segment (average age `r sprintf("%.0f", age_seg$age[age_seg$segment == "Expand social programs"])`), and the most educated (`r sprintf("%.0f", bach["Expand social programs"])`% hold a bachelor's degree or higher).
+- **Fund domestic needs** (`r fmt(100 * coef(size)[2])`). These respondents want more for education (`r pl(cls_needs, "nateduc")`), Social Security (`r pl(cls_needs, "natsoc")`), health (`r pl(cls_needs, "natheal")`), and crime (`r pl(cls_needs, "natcrime")`), but `r pm(cls_needs, "nataid")` say we spend too much on foreign aid. Party identification is evenly split (`r sprintf("%.0f", pty["Fund domestic needs", "Democrat"])`% Democratic, `r sprintf("%.0f", pty["Fund domestic needs", "Republican"])`% Republican).
+- **Moderate demands** (`r fmt(100 * coef(size)[3])`). The largest segment wants more spending on fewer things: `r pl(cls_status, "natheal")` say "too little" on health and `r pl(cls_status, "natenvir")` on the environment, which is below the two expansion-minded segments but well above the restraint segment. Most of them call military spending about right (`r fmt(100 * (1 - p_little[cls_status, "natarms"] - p_much[cls_status, "natarms"]))`). Party identification is again evenly split.
+- **Restrain social spending** (`r fmt(100 * coef(size)[4])`). This group says we spend too much on foreign aid (`r pm(cls_restr, "nataid")`), big-city problems (`r pm(cls_restr, "natcity")`), and welfare (`r pm(cls_restr, "natfare")`), yet `r pl(cls_restr, "natcrime")` want more spent on crime and `r pl(cls_restr, "natroad")` on highways. It is `r sprintf("%.0f", pty["Restrain social spending", "Republican"])`% Republican and the oldest segment (average age `r sprintf("%.0f", age_seg$age[age_seg$segment == "Restrain social spending"])`).
+
+The main finding is that party identification explains only two of the four segments. The two partisan segments together make up about `r fmt(100 * (coef(size)[1] + coef(size)[4]))` of adults, while the other `r fmt(100 * (coef(size)[2] + coef(size)[3]))` sit in segments where Democrats and Republicans are nearly equally represented.
+
+## 6. Did anything change across waves?
+
+```{r waves}
+by_year <- des %>% filter(!is.na(health_more)) %>% group_by(year) %>%
+  summarise(p = survey_mean(health_more, vartype = "ci") * 100, n = unweighted(n()))
+by_year %>% transmute(Year = year, `Say 'too little' on health` = fmt(p),
+                      `95% CI` = sprintf("%.0f to %.0f", p_low, p_upp), n) %>% knitr::kable()
+
+regTermTest(m1, ~ year_f)   # joint test of the year effect, after controlling for the other variables
+
+seg_year <- svytable(~ year_f + segment, des_lca)
+round(100 * prop.table(seg_year, 1), 0)
+seg_test <- svychisq(~ year_f + segment, des_lca)
+seg_test
+sy <- 100 * prop.table(seg_year, 1)
+```
+
+```{r wave-text, include=FALSE}
+wave_p <- regTermTest(m1, ~ year_f)$p
+stopifnot(wave_p < 0.001, coef_tab["year_f2021", "OR"] < 1, coef_tab["year_f2022", "p"] > 0.05, seg_test$p.value < 0.001)
+```
+
+The share saying "too little" on health was `r fmt(by_year$p[1])` in 2018, `r fmt(by_year$p[2])` in 2021, and `r fmt(by_year$p[3])` in 2022. After controlling for the other variables, the year effect is statistically significant (p < 0.001), but it comes from 2021 alone (OR `r orr("year_f2021")` versus 2018). The 2022 figure is back near 2018 (OR `r orr("year_f2022")`, 95% CI `r orci("year_f2022")`), so there is no sustained trend.
+
+The segment mix also changed (Rao-Scott p < 0.001). The "Restrain social spending" segment grew from `r fmt(sy["2018", "Restrain social spending"])` in 2018 to `r fmt(sy["2021", "Restrain social spending"])` in 2021 and `r fmt(sy["2022", "Restrain social spending"])` in 2022, and "Expand social programs" grew from `r fmt(sy["2018", "Expand social programs"])` to `r fmt(sy["2021", "Expand social programs"])` and `r fmt(sy["2022", "Expand social programs"])`. Both partisan segments are larger after 2018. Because 2021 was collected in a different survey mode, this analysis cannot say how much of that shift is real change in opinion and how much is a measurement effect.
+
+## Summary of findings
+
+1. Americans most want more spending on education (`r fmt(tl("Education", "little"))`), health (`r fmt(tl("Health", "little"))`), and the environment (`r fmt(tl("The environment", "little"))`), and least want more for foreign aid (`r fmt(tl("Foreign aid", "little"))`).
+2. Party identification is the strongest predictor of wanting more health spending: `r fmt(pp_party$est[1])` of Democrats versus `r fmt(pp_party$est[3])` of Republicans, after adjusting for age, sex, race, education, and year.
+3. Four spending segments emerge. Two follow party lines and make up about `r fmt(100 * (coef(size)[1] + coef(size)[4]))` of adults. The other `r fmt(100 * (coef(size)[2] + coef(size)[3]))` are split evenly between the parties.
+4. Differences between waves are small and mostly confined to 2021, a wave with a different survey mode, so they should be read cautiously.
+
+## 7. Limitations
+
+- The GSS is a cross-section, so these results describe association, not cause.
+- Latent classes are a modeling choice. A different number of classes would give a different, equally defensible, set of segments.
+- Segmentation drops respondents with any missing spending answer.
+- Survey mode changed around 2021, so wave-to-wave differences are partly a measurement question.
+- The LCA itself is unweighted. Weights are used when sizing and profiling the segments.
+
+```{r session}
+sessionInfo()
+```
